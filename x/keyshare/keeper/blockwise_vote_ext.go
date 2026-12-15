@@ -45,6 +45,9 @@ func (k Keeper) HandlePerBlockShare(
 				"height_for", height,
 				"active_expiry", activePK.Expiry)
 			commitments = queuedCommits
+			if queuedPK, ok := k.GetQueuedPubkey(ctx); ok {
+				activePK = types.ActivePubkey(queuedPK)
+			}
 		}
 	}
 
@@ -123,7 +126,7 @@ func (k Keeper) HandlePerBlockShare(
 	var listOfCommitment []distIBE.Commitment
 
 	for _, vs := range valset {
-		if ks, ok := k.GetKeyshare(ctx, vs.Validator, height); ok {
+		if ks, ok := k.GetKeyshare(ctx, vs.Validator, height); ok && ks.KeyshareIndex <= uint64(len(commitments.Commitments)) {
 			// parse stored share & corresponding commitment into the proper structs
 			keyshare, commitment, err := parseKeyshareCommitmentForHeight(suite, ks.Keyshare, commitments.Commitments[ks.KeyshareIndex-1], uint32(ks.KeyshareIndex), ibeID) // #nosec G115
 			if err != nil {
@@ -144,7 +147,11 @@ func (k Keeper) HandlePerBlockShare(
 	}
 
 	// --- aggregate SK and persist decryption key (mirror msg path) ---
-	SK, _ := distIBE.AggregateSK(suite, listOfShares, listOfCommitment, []byte(ibeID))
+	SK, _, err := distIBE.AggregateSKWithThreshold(suite, listOfShares, listOfCommitment, []byte(ibeID), uint32(expectedThreshold)) // #nosec G115
+	if err != nil {
+		k.Logger().Error(err.Error())
+		return nil
+	}
 	skBytes, err := SK.MarshalBinary()
 	if err != nil {
 		return err

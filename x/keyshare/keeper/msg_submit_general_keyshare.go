@@ -257,7 +257,19 @@ func (k msgServer) SubmitGeneralKeyshare(
 	}
 
 	// Aggregate key
-	SK, _ := distIBE.AggregateSK(suite, listOfShares, listOfCommitment, []byte(msg.IdValue))
+	SK, _, err := distIBE.AggregateSKWithThreshold(suite, listOfShares, listOfCommitment, []byte(msg.IdValue), uint32(expectedThreshold)) // #nosec G115
+	if err != nil {
+		k.Logger().Error(err.Error())
+		return &types.MsgSubmitGeneralKeyshareResponse{
+			Creator:             msg.Creator,
+			IdType:              msg.IdType,
+			IdValue:             msg.IdValue,
+			Keyshare:            msg.Keyshare,
+			KeyshareIndex:       msg.KeyshareIndex,
+			ReceivedBlockHeight: generalKeyshare.ReceivedBlockHeight,
+			Success:             true,
+		}, nil
+	}
 	skByte, err := SK.MarshalBinary()
 	if err != nil {
 		return nil, err
