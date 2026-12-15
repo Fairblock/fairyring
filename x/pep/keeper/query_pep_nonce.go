@@ -55,10 +55,14 @@ func (k Keeper) PepNonce(
 		return nil, status.Error(codes.InvalidArgument, "invalid request")
 	}
 	ctx := sdk.UnwrapSDKContext(c)
+	address, err := sdk.AccAddressFromBech32(req.Address)
+	if err != nil {
+		return nil, status.Error(codes.InvalidArgument, "invalid PEP nonce address")
+	}
 
 	val, found := k.GetPepNonce(
 		ctx,
-		req.Address,
+		address.String(),
 	)
 	if !found {
 		return nil, status.Error(codes.NotFound, "not found")

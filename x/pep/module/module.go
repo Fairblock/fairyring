@@ -1,30 +1,19 @@
 package pep
 
 import (
-	"bytes"
 	"context"
-	storetypes "cosmossdk.io/store/types"
-	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"math"
 	"strconv"
 	"strings"
 
 	"cosmossdk.io/core/appmodule"
-	cosmosmath "cosmossdk.io/math"
-	txsigning "cosmossdk.io/x/tx/signing"
-	enc "github.com/FairBlock/DistributedIBE/encryption"
 	commontypes "github.com/Fairblock/fairyring/x/common/types"
 	"github.com/cosmos/cosmos-sdk/baseapp"
 	"github.com/cosmos/cosmos-sdk/telemetry"
 	"github.com/cosmos/cosmos-sdk/x/auth/ante"
-	authsigning "github.com/cosmos/cosmos-sdk/x/auth/signing"
 	porttypes "github.com/cosmos/ibc-go/v8/modules/core/05-port/types"
-	"github.com/drand/kyber"
 	bls "github.com/drand/kyber-bls12381"
-	"google.golang.org/protobuf/types/known/anypb"
 
 	"github.com/cosmos/cosmos-sdk/client"
 	"github.com/cosmos/cosmos-sdk/codec"
@@ -54,7 +43,7 @@ var (
 )
 
 // ConsensusVersion defines the current x/pep module consensus version.
-const ConsensusVersion = 3
+const ConsensusVersion = 4
 
 // ----------------------------------------------------------------------------
 // AppModuleBasic
@@ -121,22 +110,23 @@ type AppModule struct {
 	AppModuleBasic
 
 	keeper        keeper.Keeper
-	accountKeeper types.AccountKeeper
+	accountKeeper ante.AccountKeeper
 	bankKeeper    types.BankKeeper
 
 	msgServiceRouter *baseapp.MsgServiceRouter
 	txConfig         client.TxConfig
-	simCheck         func(txEncoder sdk.TxEncoder, tx sdk.Tx) (sdk.GasInfo, *sdk.Result, error)
+	validateInnerTx  sdk.AnteHandler
+	codec            codec.Codec
 }
 
 func NewAppModule(
 	cdc codec.Codec,
 	keeper keeper.Keeper,
-	accountKeeper types.AccountKeeper,
+	accountKeeper ante.AccountKeeper,
 	bankKeeper types.BankKeeper,
 	msgServiceRouter *baseapp.MsgServiceRouter,
 	txConfig client.TxConfig,
-	simCheck func(txEncoder sdk.TxEncoder, tx sdk.Tx) (sdk.GasInfo, *sdk.Result, error),
+	validateInnerTx sdk.AnteHandler,
 ) AppModule {
 	return AppModule{
 		AppModuleBasic:   NewAppModuleBasic(cdc),
@@ -145,7 +135,8 @@ func NewAppModule(
 		bankKeeper:       bankKeeper,
 		msgServiceRouter: msgServiceRouter,
 		txConfig:         txConfig,
-		simCheck:         simCheck,
+		validateInnerTx:  validateInnerTx,
+		codec:            cdc,
 	}
 }
 
@@ -159,6 +150,10 @@ func (am AppModule) RegisterServices(cfg module.Configurator) {
 	}
 	if err := cfg.RegisterMigration(types.ModuleName, 2, m.Migrate2to3); err != nil {
 		panic(fmt.Errorf("failed to migrate x/%s from version 2 to 3: %w", types.ModuleName, err))
+	}
+	// Version 4 changes execution rules and uses the existing nonce and queue stores.
+	if err := cfg.RegisterMigration(types.ModuleName, 3, func(sdk.Context) error { return nil }); err != nil {
+		panic(fmt.Errorf("failed to migrate x/%s from version 3 to 4: %w", types.ModuleName, err))
 	}
 }
 
@@ -277,10 +272,9 @@ func (am AppModule) BeginBlock(cctx context.Context) error {
 		}
 
 		for _, eachTx := range arr.EncryptedTxs {
-			startConsumedGas := ctx.GasMeter().GasConsumed()
 			am.keeper.SetEncryptedTxProcessedHeight(ctx, eachTx.TargetHeight, eachTx.Index, uint64(ctx.BlockHeight())) // #nosec G115
 			tx := convertEncTxToDecryptionTx(eachTx)
-			err := am.decryptAndExecuteTx(ctx, tx, startConsumedGas, publicKeyPoint, skPoint)
+			err := am.decryptAndExecuteTx(ctx, tx, publicKeyPoint, skPoint)
 			if err != nil {
 				continue
 			}
@@ -330,10 +324,8 @@ func (am AppModule) BeginBlock(cctx context.Context) error {
 
 		// loop over all txs in the entry
 		for _, eachTx := range entry.TxList.EncryptedTxs {
-			startConsumedGas := ctx.GasMeter().GasConsumed()
-
 			tx := convertGenEncTxToDecryptionTx(eachTx)
-			err := am.decryptAndExecuteTx(ctx, tx, startConsumedGas, publicKeyPoint, skPoint)
+			err := am.decryptAndExecuteTx(ctx, tx, publicKeyPoint, skPoint)
 			if err != nil {
 				continue
 			}
@@ -453,7 +445,6 @@ func (am AppModule) IsAppModule() {}
 //		in.BankKeeper,
 //		in.MsgServiceRouter,
 //		in.TxConfig,
-//		// in.simCheck,
 //	)
 //
 //	return ModuleOutputs{PepKeeper: k, Module: m}
@@ -497,65 +488,6 @@ func convertGenEncTxToDecryptionTx(tx types.GeneralEncryptedTx) DecryptionTx {
 	return dtx
 }
 
-func (am AppModule) handleGasConsumption(ctx sdk.Context, recipient sdk.AccAddress, gasUsed cosmosmath.Int, gasCharged *sdk.Coin) {
-	creatorAccount := am.accountKeeper.GetAccount(ctx, recipient)
-
-	if gasCharged == nil {
-		gasCharged = &sdk.Coin{}
-	}
-
-	if gasUsed.GT(gasCharged.Amount) {
-		creatorBal := am.bankKeeper.SpendableCoins(ctx, creatorAccount.GetAddress())
-		remainingAmount := gasUsed.Sub(gasCharged.Amount)
-		denomBal := creatorBal.AmountOf(gasCharged.Denom)
-		finalChargeAmount := cosmosmath.MinInt(denomBal, remainingAmount)
-
-		deductFeeErr := ante.DeductFees(
-			am.bankKeeper,
-			ctx,
-			creatorAccount,
-			sdk.NewCoins(
-				sdk.NewCoin(
-					gasCharged.Denom,
-					finalChargeAmount,
-				),
-			),
-		)
-		if deductFeeErr != nil {
-			am.keeper.Logger().Error(
-				fmt.Sprintf("deduct failed tx fee error, remaining amount: %s, denomBal: %s, charged: %s",
-					remainingAmount.String(),
-					denomBal.String(),
-					finalChargeAmount.String()),
-			)
-			am.keeper.Logger().Error(deductFeeErr.Error())
-		} else {
-			am.keeper.Logger().Info(fmt.Sprintf(
-				"failed tx fee deducted without error, deducted: %s %s",
-				finalChargeAmount.String(),
-				gasCharged.Denom))
-		}
-	} else {
-		amount := gasCharged.Amount.Sub(gasUsed)
-		if amount.IsZero() {
-			am.keeper.Logger().Info("refund failed tx fee amount is zero, no need to refund...")
-			return
-		}
-		refundFeeErr := am.bankKeeper.SendCoinsFromModuleToAccount(
-			ctx,
-			types.ModuleName,
-			recipient,
-			sdk.NewCoins(sdk.NewCoin(gasCharged.Denom, amount)),
-		)
-		if refundFeeErr != nil {
-			am.keeper.Logger().Error("refund failed tx fee error")
-			am.keeper.Logger().Error(refundFeeErr.Error())
-		} else {
-			am.keeper.Logger().Info("failed tx fee refunded without error")
-		}
-	}
-}
-
 type UnderlyingTxEvent struct {
 	Type       string           `json:"type"`
 	Attributes []EventAttribute `json:"attributes"`
@@ -565,325 +497,4 @@ type EventAttribute struct {
 	Key   string `json:"key"`
 	Value string `json:"value"`
 	Index bool   `json:"index"`
-}
-
-func (am AppModule) processFailedEncryptedTx(
-	ctx sdk.Context,
-	tx DecryptionTx,
-	failReason string,
-	startConsumedGas uint64,
-) {
-	am.keeper.Logger().Error(fmt.Sprintf("failed to process encrypted tx: %s", failReason))
-	ctx.EventManager().EmitEvent(
-		sdk.NewEvent(types.EncryptedTxRevertedEventType,
-			sdk.NewAttribute(types.EncryptedTxRevertedEventCreator, tx.Creator),
-			sdk.NewAttribute(types.EncryptedTxRevertedEventIdentity, tx.Identity),
-			sdk.NewAttribute(types.EncryptedTxRevertedEventReason, failReason),
-			sdk.NewAttribute(types.EncryptedTxRevertedEventIndex, strconv.FormatUint(tx.Index, 10)),
-		),
-	)
-
-	creatorAddr, err := sdk.AccAddressFromBech32(tx.Creator)
-	if err != nil {
-		am.keeper.Logger().Error("error while trying to parse tx creator address when processing failed encrypted tx")
-		am.keeper.Logger().Error(err.Error())
-		return
-	}
-
-	var actualGasConsumed uint64 = 0
-	if ctx.GasMeter().GasConsumed() > startConsumedGas {
-		actualGasConsumed = ctx.GasMeter().GasConsumed() - startConsumedGas
-	}
-	defer telemetry.IncrCounter(1, types.KeyTotalFailedEncryptedTx)
-	am.handleGasConsumption(ctx, creatorAddr, cosmosmath.NewIntFromUint64(actualGasConsumed), tx.ChargedGas)
-}
-
-func (am AppModule) decryptAndExecuteTx(
-	ctx sdk.Context,
-	eachTx DecryptionTx,
-	startConsumedGas uint64,
-	publicKeyPoint kyber.Point,
-	skPoint kyber.Point,
-) error {
-	if currentNonce, found := am.keeper.GetPepNonce(ctx, eachTx.Creator); found && currentNonce.Nonce == math.MaxUint64 {
-		am.processFailedEncryptedTx(ctx, eachTx, "invalid pep nonce", startConsumedGas)
-		return errors.New("invalid pep nonce")
-	}
-
-	newExecutedNonce := am.keeper.IncreasePepNonce(ctx, eachTx.Creator)
-
-	creatorAddr, err := sdk.AccAddressFromBech32(eachTx.Creator)
-	if err != nil {
-		am.processFailedEncryptedTx(ctx, eachTx, fmt.Sprintf("error parsing creator address: %s", err.Error()), startConsumedGas)
-		return err
-	}
-
-	creatorAccount := am.accountKeeper.GetAccount(ctx, creatorAddr)
-
-	txBytes, err := hex.DecodeString(eachTx.Data)
-	if err != nil {
-		am.processFailedEncryptedTx(ctx, eachTx, fmt.Sprintf("error decoding tx data to bytes: %s", err.Error()), startConsumedGas)
-		return err
-	}
-
-	var decryptedTx bytes.Buffer
-	var txBuffer bytes.Buffer
-	_, err = txBuffer.Write(txBytes)
-	if err != nil {
-		am.processFailedEncryptedTx(ctx, eachTx, fmt.Sprintf("error while writing bytes to tx buffer: %s", err.Error()), startConsumedGas)
-		return err
-	}
-
-	err = enc.Decrypt(publicKeyPoint, skPoint, &decryptedTx, &txBuffer)
-	if err != nil {
-		am.processFailedEncryptedTx(ctx, eachTx, fmt.Sprintf("error decrypting tx data: %s", err.Error()), startConsumedGas)
-		return err
-	}
-
-	am.keeper.Logger().Info(fmt.Sprintf("Decrypt TX Successfully: %s", decryptedTx.String()))
-
-	txDecoderTx, err := am.txConfig.TxDecoder()(decryptedTx.Bytes())
-
-	if err != nil {
-		am.keeper.Logger().Error("Decoding Tx error in BeginBlock... Trying JSON Decoder")
-		am.keeper.Logger().Error(err.Error())
-
-		txDecoderTx, err = am.txConfig.TxJSONDecoder()(decryptedTx.Bytes())
-		if err != nil {
-			am.keeper.Logger().Error("JSON Decoding Tx error in BeginBlock")
-			am.keeper.Logger().Error(err.Error())
-			ctx.EventManager().EmitEvent(
-				sdk.NewEvent(types.EncryptedTxRevertedEventType,
-					sdk.NewAttribute(types.EncryptedTxRevertedEventCreator, eachTx.Creator),
-					sdk.NewAttribute(types.EncryptedTxRevertedEventIdentity, eachTx.Identity),
-					sdk.NewAttribute(types.EncryptedTxRevertedEventReason, "Unable to decode tx data to Cosmos Tx"),
-					sdk.NewAttribute(types.EncryptedTxRevertedEventIndex, strconv.FormatUint(eachTx.Index, 10)),
-				),
-			)
-
-			am.processFailedEncryptedTx(ctx, eachTx, fmt.Sprintf("error trying to json decoding tx: %s", err.Error()), startConsumedGas)
-			return err
-		} else {
-			am.keeper.Logger().Error("TX Successfully Decode with JSON Decoder")
-		}
-	}
-
-	wrappedTx, err := am.txConfig.WrapTxBuilder(txDecoderTx)
-	if err != nil {
-		am.processFailedEncryptedTx(ctx, eachTx, fmt.Sprintf("error when trying to wrap decoded tx to tx builder: %s", err.Error()), startConsumedGas)
-		return err
-	}
-
-	sigs, err := wrappedTx.GetTx().GetSignaturesV2()
-	if err != nil {
-		am.processFailedEncryptedTx(ctx, eachTx, fmt.Sprintf("error getting decoded tx signatures: %s", err.Error()), startConsumedGas)
-		return err
-	}
-
-	if len(sigs) != 1 {
-		am.processFailedEncryptedTx(ctx, eachTx, "number of provided signatures is more than one", startConsumedGas)
-		return err
-	}
-
-	signers, err := wrappedTx.GetTx().GetSigners()
-	if err != nil {
-		am.processFailedEncryptedTx(ctx, eachTx, "not able to get signature signers", startConsumedGas)
-		return err
-	}
-
-	if len(sigs) != len(signers) {
-		am.processFailedEncryptedTx(ctx, eachTx, "number of signature not equals to number of signers", startConsumedGas)
-		return err
-	}
-
-	txMsgs := wrappedTx.GetTx().GetMsgs()
-
-	if len(sigs) != len(txMsgs) {
-		am.processFailedEncryptedTx(ctx, eachTx, "number of provided signatures is not equals to number of tx messages", startConsumedGas)
-		return err
-	}
-
-	if !sigs[0].PubKey.Equals(creatorAccount.GetPubKey()) {
-		am.processFailedEncryptedTx(ctx, eachTx, "tx signer is not tx sender", startConsumedGas)
-		return err
-	}
-
-	expectingNonce := newExecutedNonce - 1
-
-	if sigs[0].Sequence < expectingNonce {
-		am.processFailedEncryptedTx(ctx, eachTx, fmt.Sprintf("Incorrect Nonce sequence, Provided: %d, Expecting: %d", sigs[0].Sequence, expectingNonce), startConsumedGas)
-		return err
-	}
-
-	if sigs[0].Sequence > expectingNonce {
-		am.keeper.SetPepNonce(ctx, types.PepNonce{
-			Address: eachTx.Creator,
-			Nonce:   sigs[0].Sequence,
-		})
-	}
-
-	verifiableTx, ok := wrappedTx.GetTx().(authsigning.V2AdaptableTx)
-	if !ok {
-		am.processFailedEncryptedTx(ctx, eachTx, "Unable to parse tx to V2AdaptableTx", startConsumedGas)
-		return err
-	}
-
-	anyPk, err := cdctypes.NewAnyWithValue(sigs[0].PubKey)
-	if err != nil {
-		am.processFailedEncryptedTx(ctx, eachTx, "Unable to parse signature public key to anypb.Any", startConsumedGas)
-		return err
-	}
-
-	signingData := txsigning.SignerData{
-		Address:       creatorAddr.String(),
-		ChainID:       ctx.ChainID(),
-		AccountNumber: creatorAccount.GetAccountNumber(),
-		Sequence:      sigs[0].Sequence,
-		PubKey: &anypb.Any{
-			TypeUrl: anyPk.TypeUrl,
-			Value:   anyPk.Value,
-		},
-	}
-
-	err = authsigning.VerifySignature(
-		ctx,
-		creatorAccount.GetPubKey(),
-		signingData,
-		sigs[0].Data,
-		am.txConfig.SignModeHandler(),
-		verifiableTx.GetSigningTxData(),
-	)
-
-	if err != nil {
-		am.processFailedEncryptedTx(ctx, eachTx, fmt.Sprintf("error when verifying signature: invalid signature: %s", err.Error()), startConsumedGas)
-		return err
-	}
-
-	decryptionConsumed := ctx.GasMeter().GasConsumed() - startConsumedGas
-	simCheckGas, _, err := am.simCheck(am.txConfig.TxEncoder(), txDecoderTx)
-	// We are using SimCheck() to only estimate gas for the underlying transaction
-	// Since user is supposed to sign the underlying transaction with Pep Nonce,
-	// is expected that we gets 'account sequence mismatch' error
-	// however, the underlying tx is not expected to get other errors
-	// such as insufficient fee, out of gas etc...
-	if err != nil && !strings.Contains(err.Error(), "account sequence mismatch") {
-		am.processFailedEncryptedTx(ctx, eachTx, fmt.Sprintf("error while performing check tx: %s", err.Error()), startConsumedGas)
-		return err
-	}
-
-	txFee := wrappedTx.GetTx().GetFee()
-
-	// If it passes the CheckTx but Tx Fee is empty,
-	// that means the minimum-gas-prices for the validator is 0
-	// therefore, we are not charging for the tx execution
-	if !txFee.Empty() {
-		gasProvided := cosmosmath.NewIntFromUint64(wrappedTx.GetTx().GetGas())
-		// Underlying tx consumed gas + gas consumed on decrypting & decoding tx
-		am.keeper.Logger().Info(fmt.Sprintf("Underlying tx consumed: %d, decryption consumed: %d", simCheckGas.GasUsed, decryptionConsumed))
-		gasUsedInBig := cosmosmath.NewIntFromUint64(simCheckGas.GasUsed).Add(cosmosmath.NewIntFromUint64(decryptionConsumed))
-		newCoins := make([]sdk.Coin, len(txFee))
-		refundDenom := txFee[0].Denom
-		refundAmount := cosmosmath.NewIntFromUint64(0)
-
-		usedGasFee := sdk.NewCoin(
-			txFee[0].Denom,
-			// Tx Fee Amount Divide Provide Gas => provided gas price
-			// Provided Gas Price * Gas Used => Amount to deduct as gas fee
-			txFee[0].Amount.Mul(gasUsedInBig).Quo(gasProvided),
-		)
-
-		if eachTx.ChargedGas == nil {
-			eachTx.ChargedGas = &sdk.Coin{}
-		}
-
-		if usedGasFee.Denom != eachTx.ChargedGas.Denom {
-			am.processFailedEncryptedTx(ctx, eachTx, fmt.Sprintf("underlying tx gas denom does not match charged gas denom, got: %s, expect: %s", usedGasFee.Denom, eachTx.ChargedGas.Denom), startConsumedGas)
-			return errors.New("underlying tx gas denom does not match charged gas denom")
-		}
-
-		if usedGasFee.Amount.GT(eachTx.ChargedGas.Amount) {
-			usedGasFee.Amount = usedGasFee.Amount.Sub(eachTx.ChargedGas.Amount)
-		} else { // less than or equals to
-			refundAmount = eachTx.ChargedGas.Amount.Sub(usedGasFee.Amount)
-			usedGasFee.Amount = cosmosmath.NewIntFromUint64(0)
-		}
-
-		am.keeper.Logger().Info(fmt.Sprintf("Deduct fee amount: %v | Refund amount: %v", newCoins, refundAmount))
-
-		if refundAmount.IsZero() {
-			deductFeeErr := ante.DeductFees(am.bankKeeper, ctx, creatorAccount, sdk.NewCoins(usedGasFee))
-			if deductFeeErr != nil {
-				am.processFailedEncryptedTx(ctx, eachTx, fmt.Sprintf("error while deducting rest of the fee: %s", err.Error()), startConsumedGas)
-				return deductFeeErr
-			} else {
-				am.keeper.Logger().Info("Fee deducted without error")
-			}
-		} else {
-			refundFeeErr := am.bankKeeper.SendCoinsFromModuleToAccount(
-				ctx,
-				types.ModuleName,
-				creatorAddr,
-				sdk.NewCoins(sdk.NewCoin(refundDenom, refundAmount)),
-			)
-			if refundFeeErr != nil {
-				am.keeper.Logger().Error("Refund fee Err")
-				am.keeper.Logger().Error(refundFeeErr.Error())
-			} else {
-				am.keeper.Logger().Info("Fee refunded without error")
-			}
-		}
-	}
-
-	defer func(sdkCtx sdk.Context, tx DecryptionTx, startGas uint64) {
-		if r := recover(); r != nil {
-			am.keeper.Logger().Error("recovered from panic in contract execution", "error", r)
-			am.processFailedEncryptedTx(sdkCtx, tx, fmt.Sprintf("panic when handling tx message: %v", r), startGas)
-		}
-	}(ctx, eachTx, startConsumedGas)
-
-	handler := am.msgServiceRouter.Handler(txMsgs[0])
-	gasMax := am.keeper.GetParams(ctx).MinGasPrice.Amount.Uint64()
-	if eachTx.ChargedGas != nil {
-		gasMax = eachTx.ChargedGas.Amount.Uint64()
-	}
-
-	gasCtx := ctx.WithGasMeter(storetypes.NewGasMeter(gasMax))
-	handlerResult, err := handler(gasCtx, txMsgs[0])
-	if err != nil {
-		am.processFailedEncryptedTx(ctx, eachTx, fmt.Sprintf("error when handling tx message: %s", err.Error()), startConsumedGas)
-		return err
-	}
-
-	underlyingTxEvents := make([]UnderlyingTxEvent, 0)
-
-	for _, e := range handlerResult.Events {
-		eventAttributes := make([]EventAttribute, 0)
-		for _, ea := range e.Attributes {
-			eventAttributes = append(eventAttributes, EventAttribute{
-				Key:   ea.Key,
-				Value: ea.Value,
-				Index: ea.Index,
-			})
-		}
-		underlyingTxEvents = append(underlyingTxEvents, UnderlyingTxEvent{
-			Type:       e.Type,
-			Attributes: eventAttributes,
-		})
-	}
-
-	eventStrArrJson, _ := json.Marshal(underlyingTxEvents)
-
-	am.keeper.Logger().Info("! Encrypted Tx Decrypted & Decoded & Executed successfully !")
-
-	ctx.EventManager().EmitEvent(
-		sdk.NewEvent(types.EncryptedTxExecutedEventType,
-			sdk.NewAttribute(types.EncryptedTxExecutedEventCreator, eachTx.Creator),
-			sdk.NewAttribute(types.EncryptedTxExecutedEventIdentity, eachTx.Identity),
-			sdk.NewAttribute(types.EncryptedTxExecutedEventData, eachTx.Data),
-			sdk.NewAttribute(types.EncryptedTxExecutedEventIndex, strconv.FormatUint(eachTx.Index, 10)),
-			sdk.NewAttribute(types.EncryptedTxExecutedEventMemo, wrappedTx.GetTx().GetMemo()),
-			sdk.NewAttribute(types.EncryptedTxExecutedEventUnderlyingEvents, string(eventStrArrJson)),
-		),
-	)
-	return nil
 }

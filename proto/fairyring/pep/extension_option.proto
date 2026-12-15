@@ -1,0 +1,9 @@
+syntax = "proto3";
+package fairyring.pep;
+
+option go_package = "github.com/Fairblock/fairyring/x/pep/types";
+
+// ExtensionOptionEncryptedTx identifies a PEP inner transaction in its signed TxBody.
+message ExtensionOptionEncryptedTx {
+  uint32 version = 1;
+}

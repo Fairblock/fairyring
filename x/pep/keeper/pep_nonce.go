@@ -20,38 +20,7 @@ func (k Keeper) SetPepNonce(ctx context.Context, pepNonce types.PepNonce) {
 	), b)
 }
 
-// IncreasePepNonce increase specific pepNonce by 1 and returns the new nonce
-func (k Keeper) IncreasePepNonce(
-	ctx context.Context,
-	address string,
-) uint64 {
-	storeAdapter := runtime.KVStoreAdapter(k.storeService.OpenKVStore(ctx))
-	store := prefix.NewStore(storeAdapter, types.KeyPrefix(types.PepNonceKeyPrefix))
-
-	b := store.Get(types.PepNonceKey(
-		address,
-	))
-
-	var nonce types.PepNonce
-	var newNonce uint64 = 2
-	if b == nil {
-		// New address ?
-		nonce = types.PepNonce{
-			Address: address,
-			Nonce:   newNonce,
-		}
-	} else {
-		k.cdc.MustUnmarshal(b, &nonce)
-		nonce.Nonce = nonce.Nonce + 1
-		newNonce = nonce.Nonce
-	}
-
-	k.SetPepNonce(ctx, nonce)
-
-	return newNonce
-}
-
-// GetPepNonce returns a pepNonce from its index
+// GetPepNonce returns the next expected nonce, with a read-only default of 1.
 func (k Keeper) GetPepNonce(
 	ctx context.Context,
 	address string,
@@ -68,7 +37,6 @@ func (k Keeper) GetPepNonce(
 			Address: address,
 			Nonce:   1,
 		}
-		k.SetPepNonce(ctx, initNonce)
 		return initNonce, true
 	}
 

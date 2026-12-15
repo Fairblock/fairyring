@@ -180,11 +180,11 @@ test-block-tx-limit: init-test-block-limit-framework \
 	-@rm -rf ./data
 	-@killall fairyringd 2>/dev/null
 
-integration-test-all: init-test-framework \
-	init-relayer \
-	test-keyshare-module
-	-@rm -rf ./data
-	./scripts/tests/stop.sh
+integration-test-all:
+	@set -e; trap './scripts/tests/stop.sh' EXIT; \
+		$(MAKE) init-test-framework; \
+		$(MAKE) init-relayer; \
+		$(MAKE) test-keyshare-module
 
 devnet-up: init-devnet
 	@echo "Fairyring Devnet is now running in the background, run 'make devnet-down' to stop devnet."
@@ -195,11 +195,10 @@ prod-config: install
 	@echo "Run 'make devnet-down' if you need to stop any already-running processes."
 
 devnet-down:
-	@echo "Killing fairyringd, fairyport, fairyringclient, ShareGenerationClient and removing previous data"
-	-@killall fairyringd 2>/dev/null
-	-@killall fairyport 2>/dev/null
-	-@killall fairyringclient 2>/dev/null
-	-@killall ShareGenerationClient 2>/dev/null
+	./scripts/devnet/start.sh stop
+
+test-pep-devnet:
+	./scripts/tests/pep_devnet.sh
 
 test-tx-limit:
 	@echo "Testing Block tx limit..."
@@ -232,18 +231,11 @@ init-test-framework: clean-testing-data install
 	./scripts/tests/start.sh
 	@sleep 3
 
-init-devnet: clean-devnet-data install
+init-devnet:
 	@echo "Initializing fairyring devnet..."
 	./scripts/devnet/start.sh
-	@sleep 5
 
-clean-devnet-data:
-	@echo "Killing fairyringd, fairyport, fairyringclient, ShareGenerationClient and removing previous data"
-	-@rm -rf ./devnet_data
-	-@killall fairyringd 2>/dev/null
-	-@killall fairyport 2>/dev/null
-	-@killall fairyringclient 2>/dev/null
-	-@killall ShareGenerationClient 2>/dev/null
+.PHONY: integration-test-all init-devnet devnet-up devnet-down test-pep-devnet
 
 clean-testing-data:
 	@echo "Killing fairyringd and removing previous data"

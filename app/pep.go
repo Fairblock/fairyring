@@ -2,11 +2,15 @@ package app
 
 import (
 	storetypes "cosmossdk.io/store/types"
+	circuitante "cosmossdk.io/x/circuit/ante"
 	wasmkeeper "github.com/CosmWasm/wasmd/x/wasm/keeper"
+	wasmtypes "github.com/CosmWasm/wasmd/x/wasm/types"
 	pepmodulekeeper "github.com/Fairblock/fairyring/x/pep/keeper"
 	pepmodule "github.com/Fairblock/fairyring/x/pep/module"
 	peptypes "github.com/Fairblock/fairyring/x/pep/types"
 	"github.com/cosmos/cosmos-sdk/runtime"
+	sdk "github.com/cosmos/cosmos-sdk/types"
+	"github.com/cosmos/cosmos-sdk/x/auth/ante"
 	authtypes "github.com/cosmos/cosmos-sdk/x/auth/types"
 	govtypes "github.com/cosmos/cosmos-sdk/x/gov/types"
 	ibcfee "github.com/cosmos/ibc-go/v8/modules/apps/29-fee"
@@ -41,6 +45,17 @@ func (app *App) registerPepModule() (porttypes.IBCModule, error) {
 		app.WasmKeeper,
 	)
 
+	// Validate against the current block state with the PEP execution gas meter.
+	validateInnerTx := sdk.ChainAnteDecorators(
+		wasmkeeper.NewCountTXDecorator(runtime.NewKVStoreService(app.GetKey(wasmtypes.StoreKey))),
+		wasmkeeper.NewGasRegisterDecorator(app.WasmKeeper.GetGasRegister()),
+		circuitante.NewCircuitBreakerDecorator(&app.CircuitBreakerKeeper),
+		ante.NewTxTimeoutHeightDecorator(),
+		ante.NewValidateMemoDecorator(app.AccountKeeper),
+		ante.NewConsumeGasForTxSizeDecorator(app.AccountKeeper),
+		ante.NewValidateSigCountDecorator(app.AccountKeeper),
+	)
+
 	// register IBC modules
 	if err := app.RegisterModules(
 		pepmodule.NewAppModule(
@@ -50,7 +65,7 @@ func (app *App) registerPepModule() (porttypes.IBCModule, error) {
 			app.BankKeeper,
 			app.MsgServiceRouter(),
 			app.txConfig,
-			app.SimCheck,
+			validateInnerTx,
 		)); err != nil {
 		return nil, err
 	}

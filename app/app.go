@@ -188,6 +188,10 @@ type App struct {
 }
 
 func init() {
+	if dir := os.Getenv("FAIRYRINGD_HOME"); dir != "" {
+		DefaultNodeHome = dir
+		return
+	}
 	userHomeDir, err := os.UserHomeDir()
 	if err != nil {
 		panic(err)
@@ -253,7 +257,6 @@ func New(
 				// This needs to be removed after IBC supports App Wiring.
 				app.GetIBCKeeper,
 				app.GetCapabilityScopedKeeper,
-				// app.SimCheck,
 				// Supply the logger
 				logger,
 

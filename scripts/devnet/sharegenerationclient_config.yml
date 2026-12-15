@@ -1,5 +1,6 @@
 checkinterval: 5
 fairyringnode:
+  gasprice: "1"
   chainid: fairyring_devnet
   denom: ufair
   grpcport: 9090

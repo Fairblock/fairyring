@@ -24,6 +24,7 @@ func GetTxCmd() *cobra.Command {
 	}
 
 	cmd.AddCommand(CmdSubmitEncryptedTx())
+	cmd.AddCommand(cmdSignInner())
 	cmd.AddCommand(CmdSubmitDecryptionKey())
 	cmd.AddCommand(CmdRequestGeneralIdentity())
 	cmd.AddCommand(CmdRequestGeneralDecryptionKey())
