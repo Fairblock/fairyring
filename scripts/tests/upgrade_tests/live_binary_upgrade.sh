@@ -7,6 +7,10 @@ repo_root=$(cd "$script_dir/../../.." && pwd)
 repos=${FAIRBLOCK_REPOS:-$(dirname "$repo_root")}
 old_ref=${OLD_REF:-main}
 new_ref=${NEW_REF:-ibe-security-fix}
+old_daemon_path=${OLD_DAEMON_PATH:-}
+old_daemon_sha256=${OLD_DAEMON_SHA256:-}
+old_daemon_commit=${OLD_DAEMON_COMMIT:-}
+inspector_ref=${INSPECTOR_REF:-}
 before_seconds=${BEFORE_SECONDS:-120}
 after_seconds=${AFTER_SECONDS:-180}
 startup_timeout=${STARTUP_TIMEOUT:-90}
@@ -21,6 +25,15 @@ node_count=6
 denom=ufair
 
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
+if [[ -n "$old_daemon_path" || -n "$old_daemon_sha256" || -n "$old_daemon_commit" ]]; then
+  [[ -f "$old_daemon_path" && -r "$old_daemon_path" ]] ||
+    fail "OLD_DAEMON_PATH must name a readable regular file"
+  [[ "$old_daemon_sha256" =~ ^[a-f0-9]{64}$ && "$old_daemon_commit" =~ ^[a-f0-9]{40}$ ]] ||
+    fail "Verified artifact mode requires OLD_DAEMON_SHA256 and OLD_DAEMON_COMMIT"
+  [[ -n "$inspector_ref" ]] || fail "Verified artifact mode requires INSPECTOR_REF"
+  [[ -z "${OLD_FAIRYRINGD_REF:-}" ]] ||
+    fail "OLD_FAIRYRINGD_REF is only used when building the old daemon from source"
+fi
 for value in "$before_seconds" "$after_seconds" "$startup_timeout" "$block_timeout" "$build_timeout" "$stop_timeout" "${epoch_blocks:-1}" "${epoch_timeout:-1}"; do
   [[ "$value" =~ ^[1-9][0-9]*$ ]] || fail "Durations, timeouts and epoch length must be positive integers"
 done
@@ -84,9 +97,7 @@ trap cleanup EXIT
 # shellcheck source=build.sh
 source "$script_dir/build.sh"
 build_binaries
-(cd "$run/worktrees/old/fairyringd" && GOWORK=off GOFLAGS= timeout "$build_timeout" \
-  go build -mod=readonly -trimpath -o "$run/bin/stopped-state" "$script_dir/stopped_state.go") \
-  > "$run/logs/build-stopped-state.log" 2>&1 || fail "Could not build read-only stopped-state inspector"
+build_stopped_state
 
 # Reserve a candidate set together to catch collisions before writing configs.
 # Each daemon also checks its bind at startup.
