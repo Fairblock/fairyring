@@ -391,11 +391,11 @@ ordinary_send() {
 }
 
 submit_encrypted() {
-  local label=$1 target=$2 key=$3 signed cipher tx index account pending
+  local label=$1 target=$2 key=$3 signed cipher tx index account
   encrypted_target=$target
   encrypted_balance=$(balance)
   encrypted_nonce=$(nonce)
-  account=$(query auth account "$sender" | jq -er '(.account.account_number // .account_number) | tonumber')
+  account=$(query auth account-info "$sender" | jq -er '.info.account_number | tonumber')
   daemon tx bank send "$sender" "$recipient" "23$denom" --from sender --generate-only --gas 200000 \
     --chain-id "$chain_id" --home "${homes[0]}" --keyring-backend test --node "$rpc_tcp" -o json > "$run/homes/unsigned.json"
   signed=$(daemon tx sign "$run/homes/unsigned.json" --from sender --offline --account-number "$account" \
@@ -410,17 +410,29 @@ submit_encrypted() {
   encrypted_index=$index
   encrypted_submit_height=$(jq -er '.height | tonumber' <<< "$tx")
   encrypted_hash=$(jq -er '.txhash' <<< "$tx")
-  pending=$(query pep show-encrypted-tx "$target" "$index")
-  jq -e --arg cipher "$cipher" '.encrypted_tx | .data == $cipher and (.processed_at_chain_height|tonumber) == 0 and .expired == false' \
-    <<< "$pending" >/dev/null || fail "$label: encrypted transaction did not enter pending state"
+  encrypted_cipher=$cipher
+  check_pending || fail "$label: encrypted transaction did not enter pending state"
   printf '%s submitted=%s height=%s target=%s index=%s\n' "$label" "$encrypted_hash" "$encrypted_submit_height" "$target" "$index" |
     tee -a "$run/evidence/encrypted.txt"
+}
+
+# Proto3 JSON may omit default-valued fields, including the pending height,
+# the first index, and the false expired flag.
+check_pending() {
+  query pep show-encrypted-tx "$encrypted_target" "$encrypted_index" "$@" |
+    jq -e --arg cipher "$encrypted_cipher" --arg sender "$sender" --argjson target "$encrypted_target" \
+      --argjson index "$encrypted_index" '
+      .encrypted_tx | .data == $cipher and .creator == $sender and (.target_height | tonumber) == $target and
+      (.index // "0" | tonumber) == $index and (.processed_at_chain_height // "0" | tonumber) == 0 and
+      (.expired // false) == false' >/dev/null
 }
 
 finish_encrypted() {
   local label=$1 processed result deadline=$((SECONDS + block_timeout)) after next_nonce
   until processed=$(query pep show-encrypted-tx "$encrypted_target" "$encrypted_index" |
-    jq -er '.encrypted_tx | select(.expired == false) | .processed_at_chain_height | tonumber | select(. > 0)'); do
+    jq -er --arg cipher "$encrypted_cipher" '
+      .encrypted_tx | select(.data == $cipher and (.expired // false) == false) |
+      .processed_at_chain_height // "0" | tonumber | select(. > 0)'); do
     health
     ((SECONDS < deadline)) || fail "$label: encrypted execution was not recorded (target $encrypted_target)"
     sleep 1
@@ -653,9 +665,7 @@ wait_clients
 check_restarted_boundary
 sha256sum --quiet -c "$run/evidence/static.sha256"
 [[ $(epoch | jq -er .active.id) == "$old_key" ]] || fail "Existing IBE epoch did not survive the swap"
-query pep show-encrypted-tx "$cross_target" "$encrypted_index" --height "$stopped_max" |
-  jq -e '.encrypted_tx | (.processed_at_chain_height|tonumber) == 0 and .expired == false' >/dev/null ||
-  fail "Cross-upgrade ciphertext was missing from preserved state"
+check_pending --height "$stopped_max" || fail "Cross-upgrade ciphertext was missing from preserved state"
 new_ready=$SECONDS
 snapshot after-ready
 
