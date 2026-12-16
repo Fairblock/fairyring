@@ -60,3 +60,8 @@ make install
 ```
 make integration-test-all
 ```
+
+## Coordinated local binary upgrade
+
+Run `make test-live-upgrade` to rehearse an offline binary replacement on an
+isolated six-node chain. See the [run instructions](upgrade_tests/README.md).

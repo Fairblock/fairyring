@@ -1,0 +1,51 @@
+# Coordinated local binary upgrade
+
+Run from the Fairyring checkout on Linux with a Go toolchain and C compiler,
+Git, Bash, curl, jq, Python 3 and GNU coreutils. The test needs loopback
+sockets and enough disk space for six binaries, source worktrees and databases.
+
+```sh
+make test-live-upgrade
+```
+
+The runner uses sibling `fairyring`, `fairyringclient` and
+`ShareGenerationClient` repositories. Set `FAIRBLOCK_REPOS` to point to
+another directory containing those clones. It resolves the cached
+`origin/<ref>` first, then the specified local ref or commit. If a clone is
+missing, it clones via SSH. Go module dependencies use the normal Go cache
+and module configuration. No programs are installed.
+
+| Variable | Default |
+| --- | --- |
+| `OLD_REF`, `NEW_REF` | `main`, `ibe-security-fix` in all three repositories |
+| `BEFORE_SECONDS`, `AFTER_SECONDS` | 120, 180 seconds after readiness |
+| `EPOCH_BLOCKS` | `BEFORE_SECONDS + 65` blocks |
+| `STARTUP_TIMEOUT`, `BLOCK_TIMEOUT`, `STOP_TIMEOUT` | 90, 120, 30 seconds |
+| `BUILD_TIMEOUT` | 1200 seconds per clone or build |
+| `RUN_PARENT` | `TMPDIR` or `/tmp` |
+| `BASE_PORT` | Automatically selected base for the six sets of loopback ports |
+
+The test starts five equal-power validators and an independent full node.
+It tests ordinary transfers, vote extensions, the PEP decryption-key mirror
+and a successful height-targeted encrypted transfer on the old binaries.
+It then commits a second encrypted transfer whose target height is beyond
+the stopping point. After stopping every process, it reads the databases
+in read-only mode and compares the committed hashes with those served by the
+upgraded nodes. The app hash for commit H comes from the header at H+1.
+The handshake logs record any replay and the script checks the stored
+block and app hashes against the resumed chain.
+
+After restart, the test checks execution of the pending transfer under its
+original epoch, another ordinary transfer, natural activation of the
+queued epoch, renewal of the queue by the upgraded generator, and execution
+of a fresh encrypted transfer. The six homes and client configuration
+are reused across the swap. The two auxiliary binaries expose metrics
+only on a wildcard listener. The harness disables those listeners and
+verifies client activity through their block-event logs.
+
+The run prints its evidence directory. `builds.tsv` records exact commits
+and SHA-256 checksums. The `evidence/` directory records heights, hashes,
+participation, public epoch IDs, hashed decryption keys and transaction
+results. Keep the rest of the run directory private. It contains ephemeral
+test credentials and raw logs. All test data is retained for inspection
+and can be removed after the run exits.

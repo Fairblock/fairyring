@@ -328,3 +328,6 @@ proto-swagger-gen:
 	@sh ./proto/scripts/protoc-swagger-gen.sh
 
 .PHONY: proto-gen proto-doc proto-swagger-gen
+.PHONY: test-live-upgrade
+test-live-upgrade:
+	bash ./scripts/tests/upgrade_tests/live_binary_upgrade.sh
