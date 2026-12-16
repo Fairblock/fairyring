@@ -21,6 +21,7 @@ and module configuration. No programs are installed.
 | `BEFORE_SECONDS`, `AFTER_SECONDS` | 120, 180 seconds after readiness |
 | `EPOCH_BLOCKS` | `BEFORE_SECONDS + 65` blocks |
 | `STARTUP_TIMEOUT`, `BLOCK_TIMEOUT`, `STOP_TIMEOUT` | 90, 120, 30 seconds |
+| `EPOCH_TIMEOUT` | `3 * EPOCH_BLOCKS + BLOCK_TIMEOUT` seconds to reach the upgraded generator epoch |
 | `BUILD_TIMEOUT` | 1200 seconds per clone or build |
 | `RUN_PARENT` | `TMPDIR` or `/tmp` |
 | `BASE_PORT` | Automatically selected base for the six sets of loopback ports |
@@ -33,12 +34,18 @@ the stopping point. After stopping every process, it reads the databases
 in read-only mode and compares the committed hashes with those served by the
 upgraded nodes. The app hash for commit H comes from the header at H+1.
 The handshake logs record any replay and the script checks the stored
-block and app hashes against the resumed chain.
+block and app hashes against the resumed chain. A clean stop can leave zero
+blocks to replay. Genesis replay and a restart with an uncommitted application
+tail require separate rehearsals.
 
 After restart, the test checks execution of the pending transfer under its
-original epoch, another ordinary transfer, natural activation of the
-queued epoch, renewal of the queue by the upgraded generator, and execution
-of a fresh encrypted transfer. The six homes and client configuration
+original epoch, another ordinary transfer, and an encrypted transfer under
+the key already queued before the swap. It records the queue transaction
+from the upgraded generator, waits for that exact key to activate, and
+checks an encrypted transfer under it. All six nodes must agree on the
+activation and execution hashes, and all five validators must participate
+in the new epoch. This extends the run beyond the 180-second observation
+when needed. The six homes and client configuration
 are reused across the swap. The two auxiliary binaries expose metrics
 only on a wildcard listener. The harness disables those listeners and
 verifies client activity through their block-event logs.

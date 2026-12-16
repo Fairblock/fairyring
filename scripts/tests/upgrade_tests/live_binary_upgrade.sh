@@ -14,16 +14,18 @@ block_timeout=${BLOCK_TIMEOUT:-120}
 build_timeout=${BUILD_TIMEOUT:-1200}
 stop_timeout=${STOP_TIMEOUT:-30}
 epoch_blocks=${EPOCH_BLOCKS:-}
+epoch_timeout=${EPOCH_TIMEOUT:-}
 ve_height=10
 validator_count=5
 node_count=6
 denom=ufair
 
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
-for value in "$before_seconds" "$after_seconds" "$startup_timeout" "$block_timeout" "$build_timeout" "$stop_timeout" "${epoch_blocks:-1}"; do
+for value in "$before_seconds" "$after_seconds" "$startup_timeout" "$block_timeout" "$build_timeout" "$stop_timeout" "${epoch_blocks:-1}" "${epoch_timeout:-1}"; do
   [[ "$value" =~ ^[1-9][0-9]*$ ]] || fail "Durations, timeouts and epoch length must be positive integers"
 done
 epoch_blocks=${epoch_blocks:-$((before_seconds + 65))}
+epoch_timeout=${epoch_timeout:-$((3 * epoch_blocks + block_timeout))}
 for tool in git go jq curl python3 timeout sha256sum; do
   command -v "$tool" >/dev/null || fail "Missing command: $tool"
 done
@@ -32,8 +34,8 @@ run=$(mktemp -d "${RUN_PARENT:-${TMPDIR:-/tmp}}/fairyring-live-upgrade.XXXXXXXX"
 printf 'Run directory: %s\n' "$run"
 exec > >(tee "$run/run.log") 2>&1
 mkdir -p "$run"/{logs,evidence,bin/{old,new},homes,clients}
-printf 'ref_old=%s ref_new=%s before_seconds=%s after_seconds=%s epoch_blocks=%s\n' \
-  "$old_ref" "$new_ref" "$before_seconds" "$after_seconds" "$epoch_blocks" | tee "$run/evidence/settings.txt"
+printf 'ref_old=%s ref_new=%s before_seconds=%s after_seconds=%s epoch_blocks=%s epoch_timeout=%s\n' \
+  "$old_ref" "$new_ref" "$before_seconds" "$after_seconds" "$epoch_blocks" "$epoch_timeout" | tee "$run/evidence/settings.txt"
 
 phase=old
 stage=build
@@ -292,10 +294,19 @@ min_synced() {
 }
 
 wait_height() {
-  local target=$1 deadline=$((SECONDS + block_timeout)) min
-  until min=$(min_synced) && ((min >= target)); do
+  local target=$1 timeout=${2:-$block_timeout}
+  local deadline=$((SECONDS + timeout)) min last=0 last_progress=$SECONDS
+  while true; do
     health
-    ((SECONDS < deadline)) || fail "Six synced nodes did not reach height $target"
+    if min=$(min_synced); then
+      if ((min >= target)); then return; fi
+      if ((min > last)); then
+        last=$min
+        last_progress=$SECONDS
+      fi
+    fi
+    ((SECONDS < deadline && SECONDS - last_progress < block_timeout)) ||
+      fail "Six synced nodes did not reach height $target (last common height $last)"
     sleep 1
   done
 }
@@ -358,6 +369,44 @@ wait_epoch() {
     sleep 1
   done
   printf '%s\n' "$keys"
+}
+
+record_generated_key() {
+  local key=$1 expiry=$2 activation=$3 tx evidence hash
+  tx=$(query txs --query "queued-pubkey-created.pubkey='$key' AND tx.height > $stopped_max")
+  evidence=$(jq -ce --arg key "$key" --arg creator "$generator" --arg expiry "$expiry" \
+    --arg activation "$activation" '
+      .txs | select(length == 1) | .[0] |
+      select((.code // 0) == 0 and (.height | tonumber) < ($activation | tonumber)) |
+      select(any(.events[]; .type == "queued-pubkey-created" and
+        (.attributes | from_entries |
+          .pubkey == $key and .creator == $creator and .["expiry-height"] == $expiry and
+          .["active-pubkey-expiry-height"] == $activation))) |
+      {key_id:$key, queue_tx:.txhash, queued_at:(.height|tonumber), expiry:($expiry|tonumber)}' <<< "$tx") ||
+    fail "Missing successful queue transaction for the upgraded generator key $key"
+  hash=$(jq -er '.queue_tx' <<< "$evidence")
+  grep -Fq "Tx Broadcasted: $hash" "${client_logs[1]}" ||
+    fail "Upgraded ShareGenerationClient did not broadcast queue transaction $hash"
+  printf '%s\n' "$evidence"
+}
+
+check_active_key() {
+  local module=$1 height=$2 key=$3
+  query "$module" show-active-pub-key --height "$height" |
+    jq -e --arg key "$key" '.active_pubkey.public_key == $key' >/dev/null ||
+    fail "$module: expected active key $key at committed height $height"
+}
+
+record_activation() {
+  local label=$1 previous=$2 key=$3 height=$4
+  query keyshare show-active-pub-key --height "$((height-1))" |
+    jq -e --arg previous "$previous" --arg key "$key" '
+      .active_pubkey.public_key == $previous and .queued_pubkey.public_key == $key' >/dev/null ||
+    fail "$label: expected previous active and queued keys before height $height"
+  check_active_key keyshare "$height" "$key"
+  check_active_key pep "$height" "$key"
+  jq -cn --arg label "$label" --arg key "$key" --argjson height "$height" \
+    '{epoch:$label, key_id:$key, activated_at:$height}' | tee -a "$run/evidence/activations.jsonl"
 }
 
 check_key() {
@@ -452,6 +501,7 @@ finish_encrypted() {
   printf '%s executed height=%s balance=%s->%s nonce=%s->%s\n' \
     "$label" "$processed" "$encrypted_balance" "$after" "$encrypted_nonce" "$next_nonce" | tee -a "$run/evidence/encrypted.txt"
   check_key "$label" "$encrypted_target"
+  encrypted_execution_height=$processed
 }
 
 # The result of committing H appears in header H+1.
@@ -687,6 +737,13 @@ jq -e --argjson previous "$old_keys" '
   .active == $previous.queued and .queued.id != $previous.queued.id' <<< "$new_keys" >/dev/null ||
   fail "Subsequent epoch activation and queue renewal did not match the original key schedule"
 new_key=$(jq -er '.active.id' <<< "$new_keys")
+record_activation old-queued "$old_key" "$new_key" "$old_expiry"
+generated_key=$(jq -er '.queued.id' <<< "$new_keys")
+generated_expiry=$(jq -er '.queued.expiry' <<< "$new_keys")
+generated_activation=$(jq -er '.active.expiry' <<< "$new_keys")
+[[ "$generated_key" != "$old_key" ]] || fail "Upgraded generator reused the original active key"
+record_generated_key "$generated_key" "$generated_expiry" "$generated_activation" |
+  tee "$run/evidence/upgraded-generator-queue.json"
 submit_encrypted next-epoch-encrypted "$(( $(min_synced) + 12 ))" "$new_key"
 finish_encrypted next-epoch-encrypted
 
@@ -694,6 +751,24 @@ stage=new-observation
 observe_until "$((new_ready + after_seconds))" after-observation
 participation after-observation "$snapshot_height"
 printf 'New observation elapsed=%ss\n' "$((SECONDS - new_ready))" | tee -a "$run/evidence/timing.txt"
+
+stage=upgraded-generator-epoch
+printf 'Waiting for the upgraded generator key to activate at height %s (timeout %ss)\n' \
+  "$generated_activation" "$epoch_timeout"
+wait_height "$generated_activation" "$epoch_timeout"
+record_activation upgraded-generator "$new_key" "$generated_key" "$generated_activation"
+generated_target=$(( $(min_synced) + 12 ))
+((generated_target < generated_expiry)) || fail "Upgraded generator epoch expires before the transfer target"
+submit_encrypted upgraded-generator-encrypted "$generated_target" "$generated_key"
+finish_encrypted upgraded-generator-encrypted
+check_active_key keyshare "$encrypted_execution_height" "$generated_key"
+check_active_key pep "$encrypted_execution_height" "$generated_key"
+wait_height "$((encrypted_execution_height+1))"
+check_hashes "$generated_activation" upgraded-generator-activation
+check_hashes "$encrypted_execution_height" upgraded-generator-execution
+snapshot upgraded-generator-epoch
+participation upgraded-generator-epoch "$snapshot_height"
+printf 'Total upgraded elapsed=%ss\n' "$((SECONDS - new_ready))" | tee -a "$run/evidence/timing.txt"
 
 stage=final-shutdown
 stop_group client_pids || fail "Upgraded auxiliary clients failed to stop cleanly"
