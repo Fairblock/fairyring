@@ -226,7 +226,18 @@ func (k msgServer) SendKeyshare(goCtx context.Context, msg *types.MsgSendKeyshar
 	}
 
 	// Aggregate key
-	SK, _ := distIBE.AggregateSK(suite, listOfShares, listOfCommitment, []byte(ibeID))
+	SK, _, err := distIBE.AggregateSKWithThreshold(suite, listOfShares, listOfCommitment, []byte(ibeID), uint32(expectedThreshold)) // #nosec G115
+	if err != nil {
+		k.Logger().Error(err.Error())
+		return &types.MsgSendKeyshareResponse{
+			Creator:             msg.Creator,
+			Keyshare:            msg.Message,
+			KeyshareIndex:       msg.KeyshareIndex,
+			ReceivedBlockHeight: keyshare.ReceivedBlockHeight,
+			BlockHeight:         msg.BlockHeight,
+			Success:             true,
+		}, nil
+	}
 	skByte, err := SK.MarshalBinary()
 	if err != nil {
 		return nil, err
